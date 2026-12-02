@@ -38,7 +38,7 @@ from amqtt.session import ApplicationMessage, OutgoingApplicationMessage, Sessio
 from amqtt.utils import format_client_message, gen_client_id
 
 from .events import BrokerEvents
-from .mqtt.constants import QOS_0, QOS_1, QOS_2
+from .mqtt.constants import QOS_1, QOS_2
 from .mqtt.disconnect import DisconnectPacket
 from .mqtt.protocol.handler import ProtocolHandlerConfig
 from .plugins.manager import PluginManager
@@ -709,10 +709,15 @@ class Broker:
         await self._publish_session_retained_messages(client_session)
 
         # if this is not a new session, there are subscriptions associated with them; publish any topic retained messages
-        if self.logger.isEnabledFor(logging.DEBUG):
-            self.logger.debug("Publish retained messages to a pre-existing session's subscriptions.")
-        for topic in self._subscriptions:
-            await self._publish_retained_messages_for_subscription((topic, QOS_0), client_session)
+        if client_session.parent == 1:
+            if self.logger.isEnabledFor(logging.DEBUG):
+                self.logger.debug("Publish retained messages to a pre-existing session's subscriptions.")
+            own_subscriptions = [(topic_filter, qos)
+                                 for topic_filter, subscribers in self._subscriptions.items()
+                                 for session, qos in subscribers
+                                 if session.client_id == client_session.client_id]
+            for subscription in own_subscriptions:
+                await self._publish_retained_messages_for_subscription(subscription, client_session)
 
         await self._client_message_loop(client_session, handler)
 

@@ -1027,6 +1027,68 @@ async def test_client_publish_retain_subscribe_on_reconnect(broker):
 
 
 @pytest.mark.asyncio
+async def test_client_connect_does_not_receive_retained_for_others_subscriptions(broker):
+    sub_client1 = MQTTClient(client_id='test_client1', config={'auto_reconnect': False})
+    await sub_client1.connect("mqtt://127.0.0.1")
+    ret = await sub_client1.subscribe([("/client1/topic", QOS_1)])
+    assert ret == [QOS_1]
+
+    await _client_publish("/client1/topic", b"data1", QOS_1, retain=True)
+    await asyncio.sleep(0.5)
+
+    # client2 never subscribes to /client1/topic, so it must not receive its retained message
+    sub_client2 = MQTTClient(client_id='test_client2', config={'auto_reconnect': False})
+    await sub_client2.connect("mqtt://127.0.0.1")
+    ret = await sub_client2.subscribe([("/client2/topic", QOS_1)])
+    assert ret == [QOS_1]
+
+    with pytest.raises(asyncio.TimeoutError):
+        await sub_client2.deliver_message(timeout_duration=1)
+
+    await sub_client1.disconnect()
+    await sub_client2.disconnect()
+    await asyncio.sleep(0.1)
+
+
+@pytest.mark.asyncio
+async def test_client_reconnect_receives_retained_only_for_own_subscriptions(broker):
+    other_client = MQTTClient(client_id='other_client', config={'auto_reconnect': False})
+    await other_client.connect("mqtt://127.0.0.1")
+    ret = await other_client.subscribe([("/other/topic", QOS_0)])
+    assert ret == [QOS_0]
+
+    sub_client = MQTTClient(client_id='test_client', config={'auto_reconnect': False})
+    await sub_client.connect("mqtt://127.0.0.1", cleansession=False)
+    ret = await sub_client.subscribe([("/own/topic", QOS_1)])
+    assert ret == [QOS_1]
+    await sub_client.disconnect()
+    await asyncio.sleep(0.5)
+
+    await _client_publish("/own/topic", b"own", QOS_1, retain=True)
+    await _client_publish("/other/topic", b"other", QOS_1, retain=True)
+    await asyncio.sleep(0.5)
+
+    await sub_client.reconnect(cleansession=False)
+    message = await sub_client.deliver_message(timeout_duration=1)
+    assert message is not None
+    assert message.topic == "/own/topic"
+    assert message.data == b"own"
+    assert message.qos == QOS_1
+
+    try:
+        while True:
+            message = await sub_client.deliver_message(timeout_duration=1)
+            assert message is not None
+            assert message.topic != "/other/topic", "retained message for another client's subscription"
+    except asyncio.TimeoutError:
+        pass
+
+    await sub_client.disconnect()
+    await other_client.disconnect()
+    await asyncio.sleep(0.1)
+
+
+@pytest.mark.asyncio
 async def _client_publish(topic, data, qos, retain=False) -> int | OutgoingApplicationMessage:
 
     gen_id = "pub_"
