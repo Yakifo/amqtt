@@ -13,7 +13,7 @@ import pytest
 
 from amqtt.events import BrokerEvents
 from amqtt.adapters import StreamReaderAdapter, StreamWriterAdapter
-from amqtt.broker import Broker, Server
+from amqtt.broker import Broker, Server, _WildcardFilterTrie
 from amqtt.client import MQTTClient
 from amqtt.contexts import BrokerConfig, ListenerConfig, ListenerType
 from amqtt.errors import ConnectError
@@ -1352,12 +1352,70 @@ async def test_wildcard_filter_index_follows_subscriptions(broker):
     client = MQTTClient()
     await client.connect("mqtt://127.0.0.1", cleansession=True)
     await client.subscribe([("a/b", QOS_0), ("a/#", QOS_0), ("+/b", QOS_0)])
-    assert broker._wildcard_filters == {"a/#", "+/b"}
+    assert sorted(broker._wildcard_filters.match("a/b")) == ["+/b", "a/#"]
     assert [f for f, _ in broker._candidate_subscriptions("a/b")][0] == "a/b"
     assert {f for f, _ in broker._candidate_subscriptions("a/b")} == {"a/b", "a/#", "+/b"}
-    assert {f for f, _ in broker._candidate_subscriptions("x/y")} == {"a/#", "+/b"}
+    assert {f for f, _ in broker._candidate_subscriptions("x/b")} == {"+/b"}
+    assert broker._candidate_subscriptions("x/y") == []  # only filters that can match are candidates
 
     await client.disconnect()
     await asyncio.sleep(1.5)  # the session monitor removes clean sessions once a second
     assert broker._subscriptions == {}
-    assert broker._wildcard_filters == set()
+    assert broker._wildcard_filters.match("a/b") == []
+    assert broker._wildcard_filters.children == {}  # emptied nodes are pruned
+
+
+def test_wildcard_filter_trie_edge_cases():
+    trie = _WildcardFilterTrie()
+    for a_filter in ("#", "a/#", "a/+", "+/+", "a/+/c", "+", "a/b/#", "/+", "+/"):
+        trie.add(a_filter)
+    assert sorted(trie.match("a")) == sorted(["#", "a/#", "+"])  # '#' also matches its parent level
+    assert sorted(trie.match("a/b")) == sorted(["#", "a/#", "a/+", "+/+", "a/b/#"])
+    assert sorted(trie.match("a/b/c")) == sorted(["#", "a/#", "a/+/c", "a/b/#"])
+    assert sorted(trie.match("/x")) == sorted(["#", "/+", "+/+"])  # empty first level
+    assert sorted(trie.match("x/")) == sorted(["#", "+/", "+/+"])  # empty last level
+    trie.discard("a/+")
+    trie.discard("not/there")
+    assert "a/+" not in trie.match("a/b")
+    for a_filter in ("#", "a/#", "+/+", "a/+/c", "+", "a/b/#", "/+", "+/"):
+        trie.discard(a_filter)
+    assert trie.match("a/b") == []
+    assert trie.children == {}
+
+
+@pytest.mark.asyncio
+async def test_wildcard_filter_trie_agrees_with_matches():
+    """For random filters and topics, the trie returns exactly the wildcard filters `_matches` accepts."""
+    import random
+
+    rng = random.Random(20261212)
+    words = ["a", "b", "c", "", "$SYS", "dev"]
+
+    def topic(depth):
+        return "/".join(rng.choice(words) for _ in range(depth))
+
+    def wildcard_filter():
+        levels = [rng.choice(words + ["+", "+"]) for _ in range(rng.randint(1, 4))]
+        if rng.random() < 0.4:
+            levels.append("#")
+        if "+" not in levels and "#" not in levels:
+            levels[rng.randrange(len(levels))] = "+"
+        return "/".join(levels)
+
+    broker = Broker()
+    trie = _WildcardFilterTrie()
+    filters = {wildcard_filter() for _ in range(400)}
+    for a_filter in filters:
+        trie.add(a_filter)
+    removed = set(rng.sample(sorted(filters), 100))
+    for a_filter in removed:
+        trie.discard(a_filter)
+    live = filters - removed
+
+    for _ in range(3000):
+        t = topic(rng.randint(1, 5))
+        expected = {f for f in live if broker._matches(t, f)}
+        found = trie.match(t)
+        assert len(found) == len(set(found)), t
+        assert {f for f in found if broker._matches(t, f)} == expected, t
+        assert set(found) <= live, t

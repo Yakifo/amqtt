@@ -189,6 +189,76 @@ class BrokerContext(BaseContext):
             await self._broker_instance.add_subscription((topic, qos), session)
 
 
+class _WildcardFilterTrie:
+    """Topic filters containing wildcards, stored by level, to find the ones that can match a topic.
+
+    Matching walks the tree one topic level at a time, following the literal level, ``+`` and ``#``,
+    so its cost depends on the topic's depth and on the filters that match, not on how many wildcard
+    filters exist. It returns candidates only: callers still apply ``Broker._matches``, which also
+    applies the ``$`` topic rule.
+    """
+
+    __slots__ = ("children", "filters")
+
+    def __init__(self) -> None:
+        self.children: dict[str, _WildcardFilterTrie] = {}
+        self.filters: set[str] = set()
+
+    def add(self, a_filter: str) -> None:
+        node = self
+        for level in a_filter.split("/"):
+            child = node.children.get(level)
+            if child is None:
+                child = node.children[level] = _WildcardFilterTrie()
+            node = child
+        node.filters.add(a_filter)
+
+    def discard(self, a_filter: str) -> None:
+        path: list[tuple[_WildcardFilterTrie, str]] = []
+        node = self
+        for level in a_filter.split("/"):
+            child = node.children.get(level)
+            if child is None:
+                return
+            path.append((node, level))
+            node = child
+        node.filters.discard(a_filter)
+        # prune the nodes left empty
+        for parent, level in reversed(path):
+            child = parent.children[level]
+            if child.filters or child.children:
+                break
+            del parent.children[level]
+
+    def clear(self) -> None:
+        self.children.clear()
+        self.filters.clear()
+
+    def match(self, topic: str) -> list[str]:
+        levels = topic.split("/")
+        found: list[str] = []
+        self.collect(levels, 0, found)
+        return found
+
+    def collect(self, levels: list[str], index: int, found: list[str]) -> None:
+        children = self.children
+        multi = children.get("#")
+        if multi is not None:
+            # '#' matches the remaining levels, including none ("a/#" matches "a")
+            found.extend(multi.filters)
+        if index == len(levels):
+            found.extend(self.filters)
+            return
+        level = levels[index]
+        child = children.get(level)
+        if child is not None:
+            child.collect(levels, index + 1, found)
+        if level != "+":
+            single = children.get("+")
+            if single is not None:
+                single.collect(levels, index + 1, found)
+
+
 class Broker:
     """MQTT 3.1.1 compliant broker implementation.
 
@@ -236,10 +306,9 @@ class Broker:
         self._init_states()
         self._sessions: dict[str, tuple[Session, BrokerProtocolHandler]] = {}
         self._subscriptions: dict[str, list[tuple[Session, int]]] = {}
-        # Filters of _subscriptions that contain a wildcard. Only these need matching
-        # against a published topic; any other filter matches only an identical topic,
-        # which is a dictionary lookup.
-        self._wildcard_filters: set[str] = set()
+        # Filters of _subscriptions that contain a wildcard, indexed by level. A filter without a
+        # wildcard matches only an identical topic, which is a dictionary lookup.
+        self._wildcard_filters = _WildcardFilterTrie()
         self._retained_messages: dict[str, RetainedApplicationMessage] = {}
 
         # Broadcast queue for outgoing messages
@@ -1213,15 +1282,15 @@ class Broker:
         """Topic filters that can match `topic`, with their subscriptions.
 
         A filter without a wildcard matches only the identical topic, so it is found
-        by lookup; only wildcard filters are tested. The cost per message is then
-        independent of the number of distinct exact filters (one per device in a
-        typical deployment). Callers still apply `_matches` to every candidate.
+        by lookup; wildcard filters are found by walking the filter tree by topic level.
+        The cost per message is then independent of the number of distinct filters.
+        Callers still apply `_matches` to every candidate.
         """
         candidates = []
         exact = self._subscriptions.get(topic)
         if exact is not None:
             candidates.append((topic, exact))
-        for k_filter in self._wildcard_filters:
+        for k_filter in self._wildcard_filters.match(topic):
             subscriptions = self._subscriptions.get(k_filter)
             if subscriptions is not None:
                 candidates.append((k_filter, subscriptions))
