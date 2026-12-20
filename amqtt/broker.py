@@ -238,7 +238,7 @@ class Broker:
         self._subscriptions: dict[str, list[tuple[Session, int]]] = {}
         # The topic filters each client is subscribed to (client id -> filters), so that removing a
         # session visits only its own filters instead of every filter in the broker.
-        self._session_filters: dict[str, set[str]] = {}
+        self._session_filters: dict[str | None, set[str]] = {}
         self._retained_messages: dict[str, RetainedApplicationMessage] = {}
 
         # Broadcast queue for outgoing messages
@@ -1089,7 +1089,7 @@ class Broker:
             subscriptions = self._subscriptions.get(a_filter)
             if subscriptions is None:
                 continue
-            subscriptions[:] = [(s, qos) for s, qos in subscriptions if s.client_id not in client_ids]
+            subscriptions[:] = [entry for entry in subscriptions if entry[0].client_id not in client_ids]
             if not subscriptions:
                 del self._subscriptions[a_filter]
 
