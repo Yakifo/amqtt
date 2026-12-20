@@ -1320,3 +1320,69 @@ async def test_client_without_peer_info(broker, mock_plugin_manager):
         with pytest.raises(ConnectError):
             await client.connect("mqtt://127.0.0.1/")
             await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_session_filter_index_follows_subscriptions(broker):
+    client = MQTTClient(client_id="indexed")
+    await client.connect("mqtt://127.0.0.1", cleansession=True)
+    await client.subscribe([("a/b", QOS_0), ("a/#", QOS_1)])
+    assert broker._session_filters == {"indexed": {"a/b", "a/#"}}
+
+    await client.unsubscribe(["a/b"])
+    await asyncio.sleep(0.1)
+    assert broker._session_filters == {"indexed": {"a/#"}}
+
+    await client.disconnect()
+    await asyncio.sleep(1.5)  # the session monitor removes clean sessions once a second
+    assert broker._session_filters == {}
+    # an UNSUBSCRIBE leaves its filter's (empty) list in place, as before this change
+    assert all(not subscribers for subscribers in broker._subscriptions.values())
+
+
+@pytest.mark.asyncio
+async def test_cleanup_sessions_removes_only_their_subscriptions(broker):
+    sessions = []
+    for i in range(6):
+        session = Session()
+        session.client_id = f"c{i}"
+        broker._sessions[session.client_id] = (session, None)
+        sessions.append(session)
+        await broker.add_subscription((f"dev/{i}/cmd", QOS_1), session)
+        await broker.add_subscription(("broadcast/#", QOS_0), session)
+
+    # remove four of them together, out of subscription order
+    await broker._cleanup_sessions(["c4", "c0", "c2", "c5"])
+
+    assert set(broker._sessions) == {"c1", "c3"}
+    assert set(broker._subscriptions) == {"dev/1/cmd", "dev/3/cmd", "broadcast/#"}
+    assert [s.client_id for s, _ in broker._subscriptions["broadcast/#"]] == ["c1", "c3"]
+    assert broker._session_filters == {"c1": {"dev/1/cmd", "broadcast/#"}, "c3": {"dev/3/cmd", "broadcast/#"}}
+
+    await broker._cleanup_sessions(["c1", "c3", "unknown"])
+    assert broker._subscriptions == {}
+    assert broker._session_filters == {}
+
+
+@pytest.mark.asyncio
+async def test_repeated_subscribe_keeps_one_subscription(broker):
+    session = Session()
+    session.client_id = "dup"
+    other = Session()
+    other.client_id = "other"
+    assert await broker.add_subscription(("broadcast/#", QOS_1), session) == QOS_1
+    assert await broker.add_subscription(("broadcast/#", QOS_0), other) == QOS_0
+    # subscribing again to the same filter does not add a second entry, as before (the first QoS is kept)
+    assert await broker.add_subscription(("broadcast/#", QOS_0), session) == QOS_0
+    assert broker._subscriptions["broadcast/#"] == [(session, QOS_1), (other, QOS_0)]
+
+    # after an unsubscribe, the same client can subscribe again
+    assert broker._del_subscription("broadcast/#", session) == 1
+    assert await broker.add_subscription(("broadcast/#", QOS_0), session) == QOS_0
+    assert broker._subscriptions["broadcast/#"] == [(other, QOS_0), (session, QOS_0)]
+    assert broker._session_filters == {"dup": {"broadcast/#"}, "other": {"broadcast/#"}}
+
+    # and after its session is removed
+    broker._del_sessions_subscriptions([session])
+    assert await broker.add_subscription(("broadcast/#", QOS_1), session) == QOS_1
+    assert broker._subscriptions["broadcast/#"] == [(other, QOS_0), (session, QOS_1)]

@@ -236,6 +236,9 @@ class Broker:
         self._init_states()
         self._sessions: dict[str, tuple[Session, BrokerProtocolHandler]] = {}
         self._subscriptions: dict[str, list[tuple[Session, int]]] = {}
+        # The topic filters each client is subscribed to (client id -> filters), so that removing a
+        # session visits only its own filters instead of every filter in the broker.
+        self._session_filters: dict[str | None, set[str]] = {}
         self._retained_messages: dict[str, RetainedApplicationMessage] = {}
 
         # Broadcast queue for outgoing messages
@@ -279,6 +282,7 @@ class Broker:
         try:
             self._sessions.clear()
             self._subscriptions.clear()
+            self._session_filters.clear()
             self._retained_messages.clear()
             self.transitions.start()
             if self.logger.isEnabledFor(logging.DEBUG):
@@ -446,8 +450,7 @@ class Broker:
                                         session.last_disconnect_time and
                                         session.last_disconnect_time < retain_after]
 
-            for client_id in sessions_to_remove:
-                await self._cleanup_session(client_id)
+            await self._cleanup_sessions(sessions_to_remove)
 
             session_count_after = len(self._sessions)
             if session_count_before > session_count_after and self.logger.isEnabledFor(logging.DEBUG):
@@ -462,8 +465,7 @@ class Broker:
         await self.plugins_manager.fire_event(BrokerEvents.PRE_SHUTDOWN, wait=True)
 
         # Cleanup all sessions
-        for client_id in list(self._sessions.keys()):
-            await self._cleanup_session(client_id)
+        await self._cleanup_sessions(list(self._sessions.keys()))
 
         # Clear retained messages
         if self.logger.isEnabledFor(logging.DEBUG):
@@ -494,17 +496,29 @@ class Broker:
 
     async def _cleanup_session(self, client_id: str) -> None:
         """Centralized cleanup logic for a session."""
-        session, handler = self._sessions.pop(client_id, (None, None))
+        await self._cleanup_sessions([client_id])
 
-        if handler:
+    async def _cleanup_sessions(self, client_ids: list[str]) -> None:
+        """Clean up several sessions at once.
+
+        Their subscriptions are removed together, so each affected filter's subscriber list is
+        rebuilt once, however many of its subscribers leave (a mass disconnect). This runs before
+        any await, so no client can subscribe under one of these ids in between.
+        """
+        removed = [(client_id, *self._sessions.pop(client_id, (None, None))) for client_id in client_ids]
+        sessions = [session for _, session, _ in removed if session]
+        if sessions:
             if self.logger.isEnabledFor(logging.DEBUG):
-                self.logger.debug(f"Stopping handler for session {client_id}")
-            await self._stop_handler(handler)
-        if session:
-            if self.logger.isEnabledFor(logging.DEBUG):
-                self.logger.debug(f"Clearing all subscriptions for session {client_id}")
-            await self._del_all_subscriptions(session)
-            session.clear_queues()
+                self.logger.debug(f"Clearing all subscriptions for {len(sessions)} session(s)")
+            self._del_sessions_subscriptions(sessions)
+
+        for client_id, session, handler in removed:
+            if handler:
+                if self.logger.isEnabledFor(logging.DEBUG):
+                    self.logger.debug(f"Stopping handler for session {client_id}")
+                await self._stop_handler(handler)
+            if session:
+                session.clear_queues()
 
     async def internal_message_broadcast(self, topic: str, data: bytes, qos: int | None = None) -> None:
         return await self._broadcast_message(None, topic, data, qos)
@@ -1013,8 +1027,11 @@ class Broker:
         qos = min(qos, max_qos)
         if topic_filter not in self._subscriptions:
             self._subscriptions[topic_filter] = []
-        if all(s.client_id != session.client_id for s, _ in self._subscriptions[topic_filter]):
+        # _session_filters holds exactly the filters each client is in, so this is the duplicate check
+        # without scanning the filter's subscriber list (a shared filter can have every client in it)
+        if topic_filter not in self._session_filters.get(session.client_id, ()):
             self._subscriptions[topic_filter].append((session, qos))
+            self._session_filters.setdefault(session.client_id, set()).add(topic_filter)
         else:
             if self.logger.isEnabledFor(logging.DEBUG):
                 self.logger.debug(f"Client {format_client_message(session=session)} has already subscribed to {topic_filter}")
@@ -1058,13 +1075,25 @@ class Broker:
 
     async def _del_all_subscriptions(self, session: Session) -> None:
         """Delete all topic subscriptions for a given session."""
-        filter_queue: deque[str] = deque()
-        for topic in self._subscriptions:
-            if self._del_subscription(topic, session):
-                filter_queue.append(topic)
-        for topic in filter_queue:
-            if not self._subscriptions[topic]:
-                del self._subscriptions[topic]
+        self._del_sessions_subscriptions([session])
+
+    def _del_sessions_subscriptions(self, sessions: list[Session]) -> None:
+        """Delete all topic subscriptions of the given sessions.
+
+        Visits only the filters these clients subscribed to (not every filter in the broker),
+        and rebuilds each of those subscriber lists once.
+        """
+        client_ids = {session.client_id for session in sessions}
+        filters: set[str] = set()
+        for client_id in client_ids:
+            filters.update(self._session_filters.pop(client_id, ()))
+        for a_filter in filters:
+            subscriptions = self._subscriptions.get(a_filter)
+            if subscriptions is None:
+                continue
+            subscriptions[:] = [entry for entry in subscriptions if entry[0].client_id not in client_ids]
+            if not subscriptions:
+                del self._subscriptions[a_filter]
 
     def _del_subscription(self, a_filter: str, session: Session) -> int:
         """Delete a session subscription on a given topic.
@@ -1084,6 +1113,11 @@ class Broker:
                         )
                     subscriptions.pop(index)
                     deleted += 1
+                    client_filters = self._session_filters.get(session.client_id)
+                    if client_filters is not None:
+                        client_filters.discard(a_filter)
+                        if not client_filters:
+                            del self._session_filters[session.client_id]
                     break
         except KeyError:
             if self.logger.isEnabledFor(logging.DEBUG):
