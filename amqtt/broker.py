@@ -1027,7 +1027,9 @@ class Broker:
         qos = min(qos, max_qos)
         if topic_filter not in self._subscriptions:
             self._subscriptions[topic_filter] = []
-        if all(s.client_id != session.client_id for s, _ in self._subscriptions[topic_filter]):
+        # _session_filters holds exactly the filters each client is in, so this is the duplicate check
+        # without scanning the filter's subscriber list (a shared filter can have every client in it)
+        if topic_filter not in self._session_filters.get(session.client_id, ()):
             self._subscriptions[topic_filter].append((session, qos))
             self._session_filters.setdefault(session.client_id, set()).add(topic_filter)
         else:
