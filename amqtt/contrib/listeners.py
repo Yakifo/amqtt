@@ -188,7 +188,25 @@ class ReloadableExternalTLSListener:
         if not isinstance(context, ssl.SSLContext):
             msg = "ssl_context_factory must return ssl.SSLContext"
             raise TypeError(msg)
+        self._capture_inbound_sni(context)
         return context
+
+    def _capture_inbound_sni(self, context: ssl.SSLContext) -> None:
+        """Let the broker record the SNI sent by clients (`Session.inbound_sni`), keeping any existing callback."""
+        capture = self.broker._sni_callback  # ruff: ignore[private-member-access]
+        previous = context.sni_callback
+        if previous is None:
+            context.sni_callback = capture
+            return
+        if previous == capture or getattr(previous, "amqtt_sni_capture", False):
+            return
+
+        def capture_and_forward(ssl_object: ssl.SSLObject, server_name: str, ssl_context: ssl.SSLContext) -> int | None:
+            capture(ssl_object, server_name, ssl_context)
+            return previous(ssl_object, server_name, ssl_context)
+
+        capture_and_forward.amqtt_sni_capture = True  # type: ignore[attr-defined]
+        context.sni_callback = capture_and_forward
 
     async def _create_server(self, context: ssl.SSLContext) -> asyncio.Server:
         kwargs: dict[str, Any] = {
