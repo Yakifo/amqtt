@@ -189,13 +189,19 @@ class BrokerContext(BaseContext):
             await self._broker_instance.add_subscription((topic, qos), session)
 
 
+# Clients choose how many levels a filter has (up to 65,535). The limit bounds the recursion and the
+# number of nodes one filter can create in _WildcardFilterTrie.
+_MAX_INDEXED_LEVELS = 64
+
+
 class _WildcardFilterTrie:
     """Topic filters containing wildcards, stored by level, to find the ones that can match a topic.
 
     Matching walks the tree one topic level at a time, following the literal level, ``+`` and ``#``,
     so its cost depends on the topic's depth and on the filters that match, not on how many wildcard
     filters exist. It returns candidates only: callers still apply ``Broker._matches``, which also
-    applies the ``$`` topic rule.
+    applies the ``$`` topic rule. A filter with more than ``_MAX_INDEXED_LEVELS`` levels is stored by
+    its first levels only, as if ``#`` followed them.
     """
 
     __slots__ = ("children", "filters")
@@ -204,9 +210,16 @@ class _WildcardFilterTrie:
         self.children: dict[str, _WildcardFilterTrie] = {}
         self.filters: set[str] = set()
 
+    @staticmethod
+    def split(a_filter: str) -> list[str]:
+        levels = a_filter.split("/", _MAX_INDEXED_LEVELS)
+        if len(levels) > _MAX_INDEXED_LEVELS:
+            levels[_MAX_INDEXED_LEVELS] = "#"
+        return levels
+
     def add(self, a_filter: str) -> None:
         node = self
-        for level in a_filter.split("/"):
+        for level in self.split(a_filter):
             child = node.children.get(level)
             if child is None:
                 child = node.children[level] = _WildcardFilterTrie()
@@ -216,7 +229,7 @@ class _WildcardFilterTrie:
     def discard(self, a_filter: str) -> None:
         path: list[tuple[_WildcardFilterTrie, str]] = []
         node = self
-        for level in a_filter.split("/"):
+        for level in self.split(a_filter):
             child = node.children.get(level)
             if child is None:
                 return

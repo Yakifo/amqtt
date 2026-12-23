@@ -1383,6 +1383,22 @@ def test_wildcard_filter_trie_edge_cases():
     assert trie.children == {}
 
 
+@pytest.mark.parametrize("levels", [63, 64, 65, 66, 65535])
+def test_wildcard_filter_trie_with_deep_filters(levels):
+    """Clients choose the number of levels, so it must not reach the recursion limit."""
+    trie = _WildcardFilterTrie()
+    topic = "/" * (levels - 1)
+    filters = [topic + "+", topic + "#", "+" + topic]
+    for a_filter in filters:
+        trie.add(a_filter)
+    assert sorted(trie.match(topic)) == sorted(filters)
+    trie.discard(filters[0])
+    assert sorted(trie.match(topic)) == sorted(filters[1:])  # filters with the same first levels are kept apart
+    for a_filter in filters[1:]:
+        trie.discard(a_filter)
+    assert trie.children == {}
+
+
 @pytest.mark.asyncio
 async def test_wildcard_filter_trie_agrees_with_matches():
     """For random filters and topics, the trie returns exactly the wildcard filters `_matches` accepts."""
