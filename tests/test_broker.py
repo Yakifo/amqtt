@@ -826,6 +826,57 @@ async def test_client_subscribe_publish(broker):
 
 
 @pytest.mark.asyncio
+async def test_client_will_delivered_at_subscription_qos(broker):
+    # [MQTT-3.8.4-6] a QoS 2 will goes to a QoS 0 subscription as QoS 0
+    sub_client = MQTTClient()
+    await sub_client.connect("mqtt://127.0.0.1")
+    ret = await sub_client.subscribe([("/will", QOS_0)])
+    assert ret == [QOS_0]
+
+    conn_reader, conn_writer = await asyncio.open_connection("127.0.0.1", 1883)
+    reader = StreamReaderAdapter(conn_reader)
+    writer = StreamWriterAdapter(conn_writer)
+    vh = ConnectVariableHeader()
+    vh.keep_alive = 10
+    vh.clean_session_flag = True
+    vh.will_flag = True
+    vh.will_qos = QOS_2
+    payload = ConnectPayload()
+    payload.client_id = "will_client"
+    payload.will_topic = "/will"
+    payload.will_message = b"gone"
+    await ConnectPacket(variable_header=vh, payload=payload).to_stream(writer)
+    await ConnackPacket.from_stream(reader)
+    # close without DISCONNECT so the broker publishes the will
+    conn_writer.close()
+
+    message = await sub_client.deliver_message(timeout_duration=2)
+    await sub_client.disconnect()
+    await asyncio.sleep(0.1)
+
+    assert message is not None
+    assert message.topic == "/will"
+    assert message.qos == QOS_0
+
+
+@pytest.mark.asyncio
+async def test_broker_broadcast_delivered_at_subscription_qos(broker):
+    sub_client = MQTTClient()
+    await sub_client.connect("mqtt://127.0.0.1")
+    ret = await sub_client.subscribe([("/sub0", QOS_0)])
+    assert ret == [QOS_0]
+
+    await broker.internal_message_broadcast("/sub0", b"data", QOS_2)
+    message = await sub_client.deliver_message(timeout_duration=1)
+    await sub_client.disconnect()
+    await asyncio.sleep(0.1)
+
+    assert message is not None
+    assert message.topic == "/sub0"
+    assert message.qos == QOS_0
+
+
+@pytest.mark.asyncio
 async def test_client_subscribe_invalid(broker):
     sub_client = MQTTClient()
     await sub_client.connect("mqtt://127.0.0.1")
