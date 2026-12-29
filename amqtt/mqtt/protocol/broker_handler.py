@@ -196,6 +196,15 @@ class BrokerProtocolHandler(ProtocolHandler["BrokerContext"]):
             msg = "Will flag set, but will topic/message not present in payload"
             raise MQTTError(msg)
 
+        variable_header = connect.variable_header
+        if variable_header.will_flag and variable_header.will_qos == 0x03:
+            msg = "[MQTT-3.1.2-14] Will QoS must not be 3"
+            raise MQTTError(msg)
+
+        if not variable_header.will_flag and (variable_header.will_qos or variable_header.will_retain_flag):
+            msg = "[MQTT-3.1.2-13] [MQTT-3.1.2-15] Will QoS and Will Retain must be 0 when the Will flag is 0"
+            raise MQTTError(msg)
+
         if connect.variable_header.reserved_flag:
             msg = "[MQTT-3.1.2-3] CONNECT reserved flag must be set to 0"
             raise MQTTError(msg)

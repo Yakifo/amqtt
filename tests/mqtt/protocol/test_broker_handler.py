@@ -280,6 +280,24 @@ async def test_connack_authorize_writes_expected_return_code(authorize: bool, re
             make_connect(flags=ConnectVariableHeader.CLEAN_SESSION_FLAG | ConnectVariableHeader.RESERVED_FLAG),
             "reserved flag",
         ),
+        (
+            make_connect(
+                flags=ConnectVariableHeader.CLEAN_SESSION_FLAG
+                | ConnectVariableHeader.WILL_FLAG
+                | ConnectVariableHeader.WILL_QOS_MASK,
+                will_topic="will/topic",
+                will_message=b"gone",
+            ),
+            "Will QoS must not be 3",
+        ),
+        (
+            make_connect(flags=ConnectVariableHeader.CLEAN_SESSION_FLAG | 0x08),
+            "Will QoS and Will Retain must be 0",
+        ),
+        (
+            make_connect(flags=ConnectVariableHeader.CLEAN_SESSION_FLAG | ConnectVariableHeader.WILL_RETAIN_FLAG),
+            "Will QoS and Will Retain must be 0",
+        ),
         (make_connect(proto_name="MQIsdp"), "Incorrect protocol name"),
     ],
 )
