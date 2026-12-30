@@ -1159,7 +1159,8 @@ class Broker:
                 continue
 
             for target_session, sub_qos in subscriptions:
-                qos = broadcast.get("qos", sub_qos)
+                # [MQTT-3.8.4-6] never deliver above the QoS granted to the subscription
+                qos = min(broadcast.get("qos", sub_qos), sub_qos)
 
                 sendable = await self._topic_filtering(target_session, topic=broadcast["topic"], action=Action.RECEIVE)
                 if not sendable:
