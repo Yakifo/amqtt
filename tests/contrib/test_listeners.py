@@ -118,6 +118,44 @@ async def test_reloadable_tls_listener_accepts_mqtts_and_tracks_connections(
 
 
 @pytest.mark.asyncio
+async def test_external_tls_listener_records_inbound_sni(
+    external_broker: Broker,
+    rsa_keys: tuple[Path, Path],
+) -> None:
+    certfile, keyfile = rsa_keys
+    seen_by_own_callback = []
+
+    def context_factory() -> ssl.SSLContext:
+        context = make_server_ssl_context(certfile, keyfile)
+        context.sni_callback = lambda _ssl_object, server_name, _context: seen_by_own_callback.append(server_name)
+        return context
+
+    listener = make_unstarted_listener(external_broker, certfile, keyfile, ssl_context_factory=context_factory)
+    client = make_tls_client("sni-client")
+
+    await listener.start()
+    try:
+        await client.connect(f"mqtts://localhost:{listener.actual_port}")
+        assert client.session is not None
+        broker_session, _ = external_broker._sessions[client.session.client_id]
+        assert broker_session.inbound_sni == "localhost"
+        assert seen_by_own_callback == ["localhost"]
+        assert len(external_broker._inbound_sni_by_ssl_object) == 0
+
+        # reloading keeps a single capture in front of the factory's own callback
+        await listener.reload()
+        await client.disconnect()
+        await client.connect(f"mqtts://localhost:{listener.actual_port}")
+        broker_session, _ = external_broker._sessions[client.session.client_id]
+        assert broker_session.inbound_sni == "localhost"
+        assert seen_by_own_callback == ["localhost", "localhost"]
+        await client.disconnect()
+    finally:
+        await disconnect_client(client)
+        await listener.close()
+
+
+@pytest.mark.asyncio
 async def test_reload_replaces_accept_socket_without_dropping_existing_connections(
     external_broker: Broker,
     rsa_keys: tuple[Path, Path],
